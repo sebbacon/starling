@@ -25,9 +25,22 @@ from .reporting import (
 MAIN_ACCOUNT_NAME = "Joint"
 SALARY_COUNTERPARTY = "University of Oxfo"
 SALARY_MIN_MINOR_UNITS = 500000
-SALARY_MAX_MINOR_UNITS = 600000
+SALARY_MAX_MINOR_UNITS = 700000
+# Inbound payments from the salary counterparty at or above this size are too
+# big to be expenses, so one that falls outside the salary band is an error.
+SALARY_SUSPECT_MIN_MINOR_UNITS = 200000
 SALARY_LOOKBACK_DAYS = 62
+# Longest plausible gap between paydays is an early December payment followed
+# by an end-of-January one (~6 weeks).
+SALARY_MAX_AGE_DAYS = 45
 SALARY_DRAWDOWN_SPACE = "Salary drawdown"
+
+# Salary feed item UIDs whose allocations were made by hand; the automation
+# makes no transfers for these cycles.
+MANUALLY_HANDLED_CYCLE_IDS = (
+    # 27 Nov 2026 salary (6083.88): missed because it exceeded the old 6000 cap.
+    "a52094d8-7e01-4a18-87fc-aee8a48bf58e",
+)
 
 FIXED_ALLOCATIONS = (
     ("mortgage", "Mortgage (monthly)", 99800),
@@ -154,8 +167,19 @@ def run_salary_automation(
 
         salary_minor_units = salary["minor_units"]
         salary_time = salary["timestamp"]
+        _check_salary_is_recent(salary_time, now=now_utc)
         cycle_id = salary["feed_item_uid"]
         currency = salary["currency"]
+
+        if cycle_id in MANUALLY_HANDLED_CYCLE_IDS:
+            return {
+                "status": "cycle_handled_manually",
+                "cycleId": cycle_id,
+                "salaryTimestamp": salary_time.isoformat(),
+                "executed": 0,
+                "alreadyDone": 0,
+                "actions": [],
+            }
 
         allocations, drawdown_funding = _plan_initial_allocations(
             spaces=spaces,
@@ -351,6 +375,7 @@ def _find_latest_salary_payment(
     feed_items: List[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     candidates = []
+    unrecognised = []
     for item in feed_items:
         if not _matches_salary_counterparty(item):
             continue
@@ -361,9 +386,15 @@ def _find_latest_salary_payment(
             money.minor_units,
             item.get("direction"),
         )
-        if amount_minor_units < SALARY_MIN_MINOR_UNITS:
+        if amount_minor_units < SALARY_SUSPECT_MIN_MINOR_UNITS:
             continue
-        if amount_minor_units > SALARY_MAX_MINOR_UNITS:
+        if not SALARY_MIN_MINOR_UNITS <= amount_minor_units <= SALARY_MAX_MINOR_UNITS:
+            unrecognised.append(
+                {
+                    "timestamp": _extract_timestamp(item),
+                    "minor_units": amount_minor_units,
+                }
+            )
             continue
         feed_item_uid = item.get("feedItemUid")
         if not feed_item_uid:
@@ -378,9 +409,25 @@ def _find_latest_salary_payment(
             }
         )
 
-    if not candidates:
-        return None
-    return max(candidates, key=lambda value: value["timestamp"])
+    latest = max(candidates, key=lambda value: value["timestamp"], default=None)
+    for payment in unrecognised:
+        if latest is None or payment["timestamp"] > latest["timestamp"]:
+            raise SalaryAutomationError(
+                f"Payment of {payment['minor_units'] / 100:.2f} from "
+                f"{SALARY_COUNTERPARTY} on {payment['timestamp'].date()} looks "
+                f"like a salary but is outside the expected range "
+                f"{SALARY_MIN_MINOR_UNITS / 100:.2f}-{SALARY_MAX_MINOR_UNITS / 100:.2f}"
+            )
+    return latest
+
+
+def _check_salary_is_recent(salary_time: datetime, *, now: datetime) -> None:
+    if now - salary_time > timedelta(days=SALARY_MAX_AGE_DAYS):
+        raise SalaryAutomationError(
+            f"Latest salary detected was on {salary_time.date()}, more than "
+            f"{SALARY_MAX_AGE_DAYS} days ago; a newer payment has probably "
+            f"been missed"
+        )
 
 
 def _matches_salary_counterparty(item: Dict[str, Any]) -> bool:

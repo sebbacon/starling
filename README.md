@@ -65,7 +65,7 @@ If `STARLING_PAT` is missing, the commands fail fast with a clear error so secre
 
 A daily automation handles allocating the monthly University of Oxford salary payment across Starling Spaces. It runs automatically via GitHub Actions at 07:00 UTC every day; you can also trigger it manually from the Actions tab.
 
-When it detects a qualifying inbound payment (£5,000–£6,000 from University of Oxford) in the Joint account it:
+When it detects a qualifying inbound payment (£5,000–£7,000 from University of Oxford) in the Joint account it:
 
 1. Transfers fixed amounts to Mortgage, Groceries, and Holidays spaces
 2. Tops up Bills and Kids spaces to their target balances

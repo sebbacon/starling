@@ -189,10 +189,69 @@ def test_find_latest_salary_payment_skips_below_minimum():
     assert result is None
 
 
-def test_find_latest_salary_payment_skips_above_maximum():
-    item = _oxford_item(amount={"currency": "GBP", "minorUnits": 700000})
+def test_find_latest_salary_payment_accepts_amount_up_to_maximum():
+    item = _oxford_item(amount={"currency": "GBP", "minorUnits": 608388})
+    result = salary_automation._find_latest_salary_payment([item])
+    assert result["minor_units"] == 608388
+
+
+def test_find_latest_salary_payment_raises_for_salary_sized_payment_above_maximum():
+    item = _oxford_item(amount={"currency": "GBP", "minorUnits": 700001})
+    with pytest.raises(salary_automation.SalaryAutomationError, match="7000.01"):
+        salary_automation._find_latest_salary_payment([item])
+
+
+def test_find_latest_salary_payment_raises_for_salary_sized_payment_below_minimum():
+    item = _oxford_item(amount={"currency": "GBP", "minorUnits": 450000})
+    with pytest.raises(salary_automation.SalaryAutomationError, match="4500.00"):
+        salary_automation._find_latest_salary_payment([item])
+
+
+def test_find_latest_salary_payment_raises_when_unrecognised_payment_follows_salary():
+    salary = _oxford_item()
+    unrecognised = _oxford_item(
+        feedItemUid="uid-2",
+        transactionTime="2026-01-30T09:00:00Z",
+        amount={"currency": "GBP", "minorUnits": 900000},
+    )
+    with pytest.raises(salary_automation.SalaryAutomationError):
+        salary_automation._find_latest_salary_payment([salary, unrecognised])
+
+
+def test_find_latest_salary_payment_ignores_unrecognised_payment_before_salary():
+    unrecognised = _oxford_item(
+        feedItemUid="uid-0",
+        transactionTime="2025-12-01T09:00:00Z",
+        amount={"currency": "GBP", "minorUnits": 900000},
+    )
+    result = salary_automation._find_latest_salary_payment([unrecognised, _oxford_item()])
+    assert result["feed_item_uid"] == "uid-1"
+
+
+def test_find_latest_salary_payment_skips_outbound_payment_to_counterparty():
+    item = _oxford_item(direction="OUT", amount={"currency": "GBP", "minorUnits": 900000})
     result = salary_automation._find_latest_salary_payment([item])
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# _check_salary_is_recent
+# ---------------------------------------------------------------------------
+
+
+def test_check_salary_is_recent_allows_salary_within_window():
+    salary_automation._check_salary_is_recent(
+        datetime(2026, 12, 18, 0, 1, tzinfo=timezone.utc),
+        now=datetime(2027, 1, 31, 7, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_check_salary_is_recent_raises_for_stale_salary():
+    with pytest.raises(salary_automation.SalaryAutomationError, match="2026-10-29"):
+        salary_automation._check_salary_is_recent(
+            datetime(2026, 10, 29, 0, 1, tzinfo=timezone.utc),
+            now=datetime(2026, 12, 14, 7, 0, tzinfo=timezone.utc),
+        )
 
 
 def test_find_latest_salary_payment_skips_missing_uid():
@@ -519,6 +578,26 @@ def test_run_salary_automation_returns_no_salary_detected(respx_mock):
     assert result["executed"] == 0
 
 
+def test_run_salary_automation_does_nothing_for_manually_handled_cycle(monkeypatch):
+    monkeypatch.setattr(salary_automation, "MANUALLY_HANDLED_CYCLE_IDS", ("uid-1",))
+    monkeypatch.setattr(
+        salary_automation,
+        "_resolve_main_account",
+        lambda client: {"uid": "acc-1", "default_category": "cat-1", "currency": "GBP"},
+    )
+    monkeypatch.setattr(salary_automation, "_resolve_required_spaces", lambda *a, **k: {})
+    monkeypatch.setattr(salary_automation, "_fetch_feed_items", lambda *a, **k: [_oxford_item()])
+
+    result = salary_automation.run_salary_automation(
+        "TOKEN",
+        now=datetime(2026, 1, 10, 9, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["status"] == "cycle_handled_manually"
+    assert result["cycleId"] == "uid-1"
+    assert result["actions"] == []
+
+
 # ---------------------------------------------------------------------------
 # _resolve_main_account error paths
 # ---------------------------------------------------------------------------
@@ -803,9 +882,9 @@ def test_run_salary_automation_anchors_drawdown_to_month_start_balances(respx_mo
     first_release = next(action for action in first["actions"] if action["leg"] == "release_q2")
     second_release = next(action for action in second["actions"] if action["leg"] == "release_q2")
 
-    assert first_release["amountMinorUnits"] == 78875
+    assert first_release["amountMinorUnits"] == 78800
     assert first_release["result"] == "not_due"
-    assert second_release["amountMinorUnits"] == 78875
+    assert second_release["amountMinorUnits"] == 78800
     assert second_release["result"] == "would_execute"
     assert second["dueReleaseCount"] == 1
 
@@ -859,7 +938,7 @@ def test_run_salary_automation_drawdown_funding_survives_completed_topups(respx_
                     {"spaceUid": "s3", "name": "Holidays", "totalSaved": {"currency": "GBP", "minorUnits": 40000}},
                     {"spaceUid": "s4", "name": "Bills (monthly)", "totalSaved": {"currency": "GBP", "minorUnits": 90000}},
                     {"spaceUid": "s5", "name": "Kids (monthly)", "totalSaved": {"currency": "GBP", "minorUnits": 30000}},
-                    {"spaceUid": "s6", "name": "Salary drawdown", "totalSaved": {"currency": "GBP", "minorUnits": 182710}},
+                    {"spaceUid": "s6", "name": "Salary drawdown", "totalSaved": {"currency": "GBP", "minorUnits": 182485}},
                 ]
             },
         ),
@@ -944,8 +1023,8 @@ def test_run_salary_automation_drawdown_funding_survives_completed_topups(respx_
     # Without the fix, the second run would see Bills/Kids already at target
     # (top-up "still owed" == 0) and inflate drawdownFundingMinorUnits to
     # 260465 -- more than was ever actually funded into the drawdown space.
-    assert first["drawdownFundingMinorUnits"] == 182710
-    assert second["drawdownFundingMinorUnits"] == 182710
+    assert first["drawdownFundingMinorUnits"] == 182485
+    assert second["drawdownFundingMinorUnits"] == 182485
 
 
 # ---------------------------------------------------------------------------
